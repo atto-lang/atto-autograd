@@ -57,6 +57,47 @@ for(const x of [-2,-1,0,1,2])for(const y of [-2,-1,0,1,2]){
    assert.ok(Math.abs((f(x,y+e)-f(x,y-e))/(2*e)-gy)<1e-5);
  }
 }
+// Build the complete sample-loss DAG without handwritten parameter derivatives.
+function xorTraining(){
+ const graph=Array.from({length:12},(_,index)=>({op:'input',index}));
+ const op=(op,a,b)=>{graph.push(b===undefined?{op,a}:{op,a,b});return graph.length-1;};
+ const constant=value=>{graph.push({op:'constant',value});return graph.length-1;};
+ const h1=op('relu',op('add',op('add',op('mul',0,9),op('mul',1,10)),2));
+ const h2=op('relu',op('add',op('add',op('mul',3,9),op('mul',4,10)),5));
+ const prediction=op('add',op('add',op('mul',6,h1),op('mul',7,h2)),8);
+ const residual=op('add',prediction,op('mul',11,constant(-1)));
+ op('mul',residual,residual);
+ assert.equal(graph.length,30);
+ const code=emitScalarAD(12,graph);
+ const names=['a','b','c','d','e','f','p','q','z'];
+ const params=names.map(x=>'float '+x).join(', '),args=names.join(', ');
+ const samples=[[0,0,0],[0,1,1],[1,0,1],[1,1,0]];
+ const sample=(lane,inputs)=>'ad_grad_'+lane+'('+args+', '+inputs.map(literal).join(', ')+')';
+ const batch='fnc xor_batch_grad(int lane, '+params+'): float {\n'+names.map((_,i)=>{
+  const a=samples.map(s=>sample(i,s));
+  return 'if lane eq '+i+' then return 0.25*(('+a[0]+' + '+a[1]+') + ('+a[2]+' + '+a[3]+')); fi';
+ }).join('\n')+'\nreturn 0.0;\n}\n';
+ // Independent forward oracle; training derivatives are entirely graph-generated.
+ const predict='fnc xor_predict(float x, float y, '+params+'): float { return p * ad_relu(a*x+b*y+c) + q * ad_relu(d*x+e*y+f) + z; }\n';
+ const init=[0.5,-0.5,-0.125,-0.5,0.5,-0.125,0.5,0.5,0.125];
+ const first=[0.54296875,-0.5,-0.08203125,-0.5,0.54296875,-0.08203125,0.5322265625,0.5322265625,0.265625];
+ let body=['val float rate = 0.25;',...names.map((n,i)=>'val float '+n+'0 = '+literal(init[i])+';')];
+ for(let epoch=1;epoch<=3;epoch++){
+  const prev=names.map(n=>n+(epoch-1)).join(', ');
+  for(let i=0;i<9;i++)body.push('val float '+names[i]+epoch+' = '+names[i]+(epoch-1)+' - rate * xor_batch_grad('+i+', '+prev+');');
+ }
+ for(let i=0;i<9;i++){
+  body.push('if '+names[i]+'1 neq '+literal(first[i])+' then return 7; fi');
+  body.push('if '+names[i]+'3 eq '+names[i]+'0 then return 8; fi');
+ }
+ const final=names.map(n=>n+'3').join(', ');
+ samples.forEach(([x,y,target],i)=>body.push('val float out'+i+' = xor_predict('+literal(x)+', '+literal(y)+', '+final+') - '+literal(target)+';'));
+ body.push('val float loss = 0.25*((out0*out0 + out1*out1) + (out2*out2 + out3*out3));');
+ body.push('if !(loss >= 0.0 && loss < 0.13) then return 9; fi');
+ body.push('if !(out0 < 0.5 && out0 > -0.5 && out1 > -0.5 && out1 < 0.5 && out2 > -0.5 && out2 < 0.5 && out3 < 0.5 && out3 > -0.5) then return 10; fi');
+ body.push('return 42;');
+ return code+batch+predict+'pub fnc main(): int {\n'+body.join('\n')+'\n}\n';
+}
 try{
  // 150 exact cases across primal, reverse components and directional JVP.
  checks+=cases.length;await execute(fixture(code,cases),42);
@@ -79,10 +120,14 @@ try{
   [1,[{op:'input',index:0,extra:1}]],
   [1,[{op:'eval',a:0}]],
   [1,Array.from({length:33},()=>({op:'input',index:0}))],
-  [5,[{op:'input',index:0}]],
+  [13,[{op:'input',index:0}]],
   [1,Array(1)]
  ])assert.throws(()=>emitScalarAD(...bad),TypeError);
+ const train=xorTraining();
+ await execute(train,42);
+ const ascent=train.replace('val float rate = 0.25;','val float rate = -0.25;');
+ assert.notEqual(ascent,train);await execute(ascent,7);
  const bad='pub fnc main(): int { val int n = 1; set n <- 2; return 42; }';
  if(js)assert.throws(()=>js.compileProgramV2(bad));else{const {p,out}=compile(bad);assert.notEqual(p.status,0);assert.ok(!existsSync(out));}
- console.log('ATTO_SCALAR_AD_PASS mode='+mode+' checks='+checks+' executions='+executions+' wrong_oracle=1 repeated_edge_mutant=1 invalid_graphs=9 immutable_reject=1');
+ console.log('ATTO_SCALAR_AD_PASS mode='+mode+' checks='+checks+' executions='+executions+' wrong_oracle=1 repeated_edge_mutant=1 invalid_graphs=9 immutable_reject=1 xor_epochs=3 xor_parameters=9 ascent_reject=1');
 }finally{rmSync(work,{recursive:true,force:true});}

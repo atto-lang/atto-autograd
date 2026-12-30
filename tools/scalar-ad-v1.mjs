@@ -1,6 +1,6 @@
 // Bounded build-time AD for a closed scalar DAG. Emits Atto; never executes the graph.
 // Separate from the runtime TapeF64 API. Finite dyadic guest qualification only.
-const MAX_NODES=32, MAX_INPUTS=4;
+const MAX_NODES=32, MAX_INPUTS=12;
 function requireThat(x,msg){if(!x)throw new TypeError(msg);}
 function literal(x){
   requireThat(typeof x==='number'&&Number.isFinite(x),'finite constant required');

@@ -90,7 +90,7 @@ define module TensorTrainingVjp as
     if n == 0 || output.size != n; do
       return Err("mse VJP empty or incorrect output");
     fi
-    val float scale = 2.0 / Integer.toFloatExact(n);
+    val float scale = 2.0 / Integer.to_float_exact(n);
     for int i = 0; i < n; i++ do
       val float candidate = scale * (prediction.values[i] - target.values[i]);
       if !finite_f64(candidate); do

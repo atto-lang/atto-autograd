@@ -1,0 +1,97 @@
+name: Exact-head bounded scalar AD guest matrix
+on:
+  pull_request:
+    paths: ['tools/scalar-ad-v1.mjs','tests/scalar-ad-guest.mjs','proofs/scalar-ad-v1.smt2','.github/workflows/scalar-ad-v1.yml']
+  push:
+    branches: [main]
+    paths: ['tools/scalar-ad-v1.mjs','tests/scalar-ad-guest.mjs','proofs/scalar-ad-v1.smt2','.github/workflows/scalar-ad-v1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: llvm
+            repo: atto-lang/atto-source.llvm
+            commit: d077709076f5549984891dba63555a19b74c1539
+            tree: 0874e3f78353ba4ce342792b169d2208115b5242
+            binary: atto-llvm
+          - mode: wasm
+            repo: atto-lang/atto-source.rs
+            commit: c5730c60b0399e0516042958725c91183448645c
+            tree: 8897d4e1b784105961fc0afdaf4928cc7c8c3e97
+            binary: attoc
+          - mode: js
+            repo: atto-lang/atto-source.js
+            commit: fc5d7f7456310263514893a1fb6042cc0cfad99e
+            tree: 6214958b83fbfdc9ddc522ecf6f92701e337ce84
+            binary: src/program-v2.mjs
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact source and public compiler
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          COMPILER_REPO: ${{ matrix.repo }}
+          COMPILER_SHA: ${{ matrix.commit }}
+          COMPILER_TREE: ${{ matrix.tree }}
+          MODE: ${{ matrix.mode }}
+          BINARY: ${{ matrix.binary }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='LIBRARY_HEAD_TREE %H %T'
+          git init "$RUNNER_TEMP/compiler"
+          git -C "$RUNNER_TEMP/compiler" -c credential.helper= fetch --no-tags --depth=1 "https://github.com/$COMPILER_REPO.git" "$COMPILER_SHA"
+          git -C "$RUNNER_TEMP/compiler" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/compiler" rev-parse HEAD)" = "$COMPILER_SHA"
+          test "$(git -C "$RUNNER_TEMP/compiler" rev-parse 'HEAD^{tree}')" = "$COMPILER_TREE"
+          git -C "$RUNNER_TEMP/compiler" log -1 --format='COMPILER_HEAD_TREE %H %T'
+          if [ "$MODE" = js ]; then
+            (cd "$RUNNER_TEMP/compiler" && node --test tests/float-callable-v2.test.mjs tests/float-numeric-parity.test.mjs tests/program-ir-v2.test.mjs tests/program-ir-v2-mutations.test.mjs)
+          fi
+          if [ "$MODE" != js ]; then
+            (cd "$RUNNER_TEMP/compiler" && cargo build --locked --bin "$BINARY")
+          fi
+      - name: Execute actual guest and rejection controls
+        env:
+          MODE: ${{ matrix.mode }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = js ]; then
+            EXE="$RUNNER_TEMP/compiler/$BINARY"
+          else
+            EXE="$RUNNER_TEMP/compiler/target/debug/$BINARY"
+          fi
+          sha256sum "$EXE"
+          node tests/scalar-ad-guest.mjs "$MODE" "$EXE"
+  exact-real-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check exact head and execute model obligations
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test -z "$(git status --porcelain)"
+          sudo apt-get update -qq
+          sudo apt-get install -y z3
+          actual="$(z3 -smt2 proofs/scalar-ad-v1.smt2)"
+          printf '%s\n' "$actual"
+          test "$actual" = "$(printf 'unsat\nunsat\nsat')"

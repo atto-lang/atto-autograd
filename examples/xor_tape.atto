@@ -1,0 +1,46 @@
+// Hosted application storage. No array creation is required by the tape.
+fnc zeros(int length): Array<float> {
+  val Array<float> cells = new Array<float>();
+  for (let int i = 0; i < length; set i <- i + 1) { cells.add(0.0); }
+  return cells;
+}
+
+// Run the graph on every epoch, including the final prediction pass.
+pub fnc train_xor_ad(Array<float> x, Array<float> target, mut Array<float> w,
+    mut Array<float> v, mut Array<float> bias, mut Array<float> history): bool {
+  if x.size neq 12 || target.size neq 4 || w.size neq 24 || v.size neq 8 do return false; fi
+  if bias.size neq 1 || history.size neq 268 do return false; fi
+  // Weights 0..32, features 33..44 and targets 45..48 are the leaves.
+  // Append XW, square, output product, bias add, residual and square.
+  val Array<int> tape = [2,33,0,4,3,8, 5,49,-1,4,0,8, 2,81,24,4,8,1,
+                         1,113,32,4,0,1, 6,117,45,4,0,1, 5,121,-1,4,0,1];
+  val Array<float> seed = [0.25,0.25,0.25,0.25];
+  val values = zeros(129);
+  val adjoints = zeros(129);
+  val scratch = zeros(32);
+  val gradient = zeros(49);
+  val trace = zeros(268);
+  for (let int i = 0; i < 24; set i <- i + 1) { values[i] = w[i]; }
+  for (let int i = 0; i < 8; set i <- i + 1) { values[24 + i] = v[i]; }
+  values[32] = bias[0];
+  for (let int i = 0; i < 12; set i <- i + 1) { values[33 + i] = x[i]; }
+  for (let int i = 0; i < 4; set i <- i + 1) { values[45 + i] = target[i]; }
+
+  for (let int epoch = 0; epoch <= 4; set epoch <- epoch + 1) {
+    if !fp64_tape_vjp(tape, 49, seed, borrow! values, borrow! adjoints,
+                       borrow! scratch, borrow! gradient) do return false; fi
+    if epoch < 4 do
+      for (let int i = 0; i < 33; set i <- i + 1) {
+        values[i] = values[i] - 0.125 * gradient[i];
+        trace[epoch * 66 + i] = gradient[i];
+        trace[epoch * 66 + 33 + i] = values[i];
+      }
+    fi
+  }
+  for (let int i = 0; i < 4; set i <- i + 1) { trace[264 + i] = values[117 + i]; }
+  for (let int i = 0; i < 24; set i <- i + 1) { w[i] = values[i]; }
+  for (let int i = 0; i < 8; set i <- i + 1) { v[i] = values[24 + i]; }
+  bias[0] = values[32];
+  for (let int i = 0; i < 268; set i <- i + 1) { history[i] = trace[i]; }
+  return true;
+}

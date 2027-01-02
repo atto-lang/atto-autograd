@@ -1,0 +1,81 @@
+pub fnc main(): int {
+  val t = [3,0,-1,1,0,3, 5,3,-1,1,0,3];
+  val values = [-1.0,0.0,3.0,0.0,0.0,0.0,0.0,0.0,0.0];
+  val seed = [1.0,2.0,3.0];
+  val grad = zeros(9);
+  val temp = zeros(3);
+  val output = zeros(3);
+  if !fp64_tape_vjp(t,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 1; fi
+  if output[0] neq 0.0 || output[1] neq 0.0 || output[2] neq 18.0 do return 2; fi
+  values[2] = 2.0;
+  if !fp64_tape_vjp(t,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 3; fi
+  if output[2] neq 12.0 || values[8] neq 4.0 do return 4; fi
+  // A direct ReLU seed differentiates the choice at the kink. Stop-gradient
+  // preserves the same forward values and cuts all three reverse edges.
+  val unary = [3,0,-1,1,0,3];
+  val u = [-1.0,0.0,3.0,5.0,5.0,5.0];
+  val ug = zeros(6);
+  if !fp64_tape_vjp(unary,3,seed,borrow! u,borrow! ug,borrow! temp,borrow! output) do return 5; fi
+  if output[0] neq 0.0 || output[1] neq 0.0 || output[2] neq 3.0 do return 6; fi
+  unary[0] = 4;
+  if !fp64_tape_vjp(unary,3,seed,borrow! u,borrow! ug,borrow! temp,borrow! output) do return 7; fi
+  if output[2] neq 0.0 || u[3] neq -1.0 || u[5] neq 3.0 do return 8; fi
+
+  // The first row is also the matrix multiplier. It receives both VJPs.
+  val tied = [2,0,0,2,1,1];
+  val a = [2.0,3.0,0.0,0.0];
+  val b = [4.0,5.0];
+  val g = zeros(4);
+  val p = zeros(2);
+  if !fp64_tape_vjp(tied,2,b,borrow! a,borrow! g,borrow! temp,borrow! p) do return 9; fi
+  if a[2] neq 4.0 || a[3] neq 6.0 || p[0] neq 31.0 || p[1] neq 10.0 do return 10; fi
+  val small = [97.0];
+  a[2] = 51.0;
+  g[0] = 52.0;
+  if fp64_tape_vjp(tied,2,b,borrow! a,borrow! g,borrow! small,borrow! p) do return 11; fi
+  if a[2] neq 51.0 || g[0] neq 52.0 || small[0] neq 97.0 || p[0] neq 31.0 do return 12; fi
+  val empty = zeros(0);
+  val zero_k = [2,0,0,2,0,1];
+  if fp64_tape_vjp(zero_k,0,b,borrow! a,borrow! g,borrow! temp,borrow! empty) do return 13; fi
+  val zg = zeros(2);
+  if !fp64_tape_vjp(zero_k,0,b,borrow! p,borrow! zg,borrow! temp,borrow! empty) do return 14; fi
+  if p[0] neq 0.0 || p[1] neq 0.0 do return 15; fi
+  // No valid prefix executes when the last record is malformed.
+  val short_tape = [3,0,-1,1,0,3, 5];
+  values[3] = 61.0;
+  grad[0] = 62.0;
+  temp[0] = 63.0;
+  output[0] = 64.0;
+  if fp64_tape_vjp(short_tape,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 16; fi
+  t[7] = 4;
+  if fp64_tape_vjp(t,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 17; fi
+  t[7] = 3;
+  t[9] = 9223372036854775807;
+  if fp64_tape_vjp(t,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 18; fi
+  t[9] = 1;
+  t[6] = 7;
+  if fp64_tape_vjp(t,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 19; fi
+  t[6] = 5;
+  if fp64_tape_vjp(t,3,b,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 20; fi
+  if values[3] neq 61.0 || grad[0] neq 62.0 || temp[0] neq 63.0 || output[0] neq 64.0 do return 21; fi
+
+  // Finite primal, overflow on the second reverse contribution. The caller
+  // must never see a partial gradient. Then overflow only the forward pass.
+  let float huge = 1.0;
+  for (let int i = 0; i < 1023; set i <- i + 1) { set huge <- huge * 2.0; }
+  val dup = [1,0,0,1,0,1];
+  val leaf = [1.0,0.0];
+  val large_seed = [huge];
+  if !tape_finite(huge) do return 22; fi
+  if fp64_tape_vjp(dup,1,large_seed,borrow! leaf,borrow! zg,borrow! temp,borrow! small) do return 23; fi
+  if leaf[1] neq 2.0 || small[0] neq 97.0 do return 24; fi
+  leaf[0] = huge;
+  large_seed[0] = 0.0;
+  if fp64_tape_vjp(dup,1,large_seed,borrow! leaf,borrow! zg,borrow! temp,borrow! small) do return 25; fi
+  large_seed[0] = huge + huge;
+  leaf[0] = 1.0;
+  leaf[1] = 95.0;
+  if fp64_tape_vjp(dup,1,large_seed,borrow! leaf,borrow! zg,borrow! temp,borrow! small) do return 26; fi
+  if small[0] neq 97.0 || leaf[1] neq 95.0 do return 27; fi
+  return 42;
+}

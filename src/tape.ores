@@ -164,7 +164,7 @@ define module TapeOps as
         else
           let float expected = 0.0;
           if forward_values[a] > 0.0; do
-            expected = forward_values[a];
+            set expected <- forward_values[a];
           fi
           if saved != expected; do
             return Err("stale relu activation");

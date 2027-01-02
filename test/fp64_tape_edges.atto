@@ -1,0 +1,14 @@
+pub fnc main(): int {
+  val t = [3,0,-1,1,0,3, 5,3,-1,1,0,3];
+  val values = [-1.0,0.0,3.0,0.0,0.0,0.0,0.0,0.0,0.0];
+  val seed = [1.0,2.0,3.0];
+  val grad = zeros(9);
+  val temp = zeros(3);
+  val output = zeros(3);
+  if !fp64_tape_vjp(t,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 1; fi
+  if output[0] neq 0.0 || output[1] neq 0.0 || output[2] neq 18.0 do return 2; fi
+  values[2] = 2.0;
+  if !fp64_tape_vjp(t,3,seed,borrow! values,borrow! grad,borrow! temp,borrow! output) do return 3; fi
+  if output[2] neq 12.0 || values[8] neq 4.0 do return 4; fi
+  return 42;
+}

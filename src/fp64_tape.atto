@@ -1,0 +1,137 @@
+// A dense reverse-mode tape over borrowed FP64 spans. Each record is
+// [op, left, right, m, k, n]. Offsets count cells in the primal workspace.
+// 1 adds a scalar bias, 2 multiplies matrices, 3 applies ReLU, 4 stops
+// propagation, 5 squares and 6 subtracts elementwise. See docs/dense-tape.md.
+fnc tape_finite(float x): bool {
+  return (x - x) eq 0.0;
+}
+
+// Check all records before any workspace write. Bound the dimensions
+// before multiplication and check spans by subtraction, including empties.
+fnc tape_valid(Array<int> tape, int inputs, int capacity, int temp, int seeds): bool {
+  if tape.size < 6 || tape.size > 49152 do return false; fi
+  if inputs < 0 || inputs > capacity || capacity > 268435455 || temp > 268435455 do return false; fi
+  let int cursor = inputs;
+  let int count = 0;
+  for (let int pos = 0; pos < tape.size; set pos <- pos + 6) {
+    if tape.size - pos < 6 do return false; fi
+    val int op = tape[pos];
+    val int left = tape[pos + 1];
+    val int right = tape[pos + 2];
+    val int m = tape[pos + 3];
+    val int k = tape[pos + 4];
+    val int n = tape[pos + 5];
+    if op < 1 || op > 6 || left < 0 do return false; fi
+    if m < 0 || m > 2147483647 || k < 0 || k > 2147483647 || n < 0 || n > 2147483647 do return false; fi
+    set count <- m * n;
+    if count > capacity - cursor do return false; fi
+    if op eq 2 do
+      if left > cursor - m * k || right < 0 || right > cursor - k * n do return false; fi
+      if m * k > temp || k * n > temp || count > temp do return false; fi
+    else
+      if k neq 0 || left > cursor - count do return false; fi
+      if op eq 1 && (right < 0 || right >= cursor) do return false; fi
+      if op eq 6 && (right < 0 || right > cursor - count) do return false; fi
+      if op >= 3 && op <= 5 && right neq -1 do return false; fi
+    fi
+    set cursor <- cursor + count;
+  }
+  return cursor eq capacity && seeds eq count;
+}
+
+// Accumulate one contribution, including both edges of a tied operand.
+fnc tape_add(mut Array<float> grad, int index, float amount): bool {
+  val float combined = grad[index] + amount;
+  if !tape_finite(combined) do return false; fi
+  grad[index] = combined;
+  return true;
+}
+
+// values[0..inputs] holds the leaves. values after that prefix, grad and
+// scratch are disposable workspace. Publish the entire input VJP only
+// after every forward value and every reverse accumulation is finite.
+pub fnc fp64_tape_vjp(Array<int> tape, int inputs, Array<float> seed,
+    mut Array<float> values, mut Array<float> grad, mut Array<float> scratch,
+    mut Array<float> published): bool {
+  if grad.size neq values.size || published.size neq inputs do return false; fi
+  if !tape_valid(tape, inputs, values.size, scratch.size, seed.size) do return false; fi
+  for (let int i = 0; i < inputs; set i <- i + 1) {
+    if !tape_finite(values[i]) do return false; fi
+  }
+  for (let int i = 0; i < seed.size; set i <- i + 1) {
+    if !tape_finite(seed[i]) do return false; fi
+  }
+  let int cursor = inputs;
+  for (let int pos = 0; pos < tape.size; set pos <- pos + 6) {
+    val int op = tape[pos];
+    val int left = tape[pos + 1];
+    val int right = tape[pos + 2];
+    val int m = tape[pos + 3];
+    val int k = tape[pos + 4];
+    val int n = tape[pos + 5];
+    if op eq 2 do
+      if !fp64_matmul_view_into(m, k, n, values, left, k, false, values, right, n, false,
+                                 borrow! scratch, 0, n) do return false; fi
+    fi
+    for (let int i = 0; i < m * n; set i <- i + 1) {
+      let float y = 0.0;
+      if op eq 2 do
+        set y <- scratch[i];
+      else
+        val float x = values[left + i];
+        if op eq 1 do set y <- x + values[right]; fi
+        if op eq 3 && x > 0.0 do set y <- x; fi
+        if op eq 4 do set y <- x; fi
+        if op eq 5 do set y <- x * x; fi
+        if op eq 6 do set y <- x - values[right + i]; fi
+      fi
+      if !tape_finite(y) do return false; fi
+      values[cursor + i] = y;
+    }
+    set cursor <- cursor + m * n;
+  }
+
+  for (let int i = 0; i < cursor; set i <- i + 1) { grad[i] = 0.0; }
+  for (let int i = 0; i < seed.size; set i <- i + 1) { grad[cursor - seed.size + i] = seed[i]; }
+  for (let int pos = tape.size - 6; pos >= 0; set pos <- pos - 6) {
+    val int op = tape[pos];
+    val int left = tape[pos + 1];
+    val int right = tape[pos + 2];
+    val int m = tape[pos + 3];
+    val int k = tape[pos + 4];
+    val int n = tape[pos + 5];
+    set cursor <- cursor - m * n;
+    if op eq 2 do
+      // dA = dC B^T and dB = A^T dC. The scratch is reused, even for A == B.
+      if !fp64_matmul_view_into(m, n, k, grad, cursor, n, false, values, right, n, true,
+                                 borrow! scratch, 0, k) do return false; fi
+      for (let int i = 0; i < m * k; set i <- i + 1) {
+        if !tape_add(borrow! grad, left + i, scratch[i]) do return false; fi
+      }
+      if !fp64_matmul_view_into(k, m, n, values, left, k, true, grad, cursor, n, false,
+                                 borrow! scratch, 0, n) do return false; fi
+      for (let int i = 0; i < k * n; set i <- i + 1) {
+        if !tape_add(borrow! grad, right + i, scratch[i]) do return false; fi
+      }
+    else
+      for (let int i = 0; i < m * n; set i <- i + 1) {
+        val float g = grad[cursor + i];
+        val float x = values[left + i];
+        if op eq 1 || op eq 6 || (op eq 3 && x > 0.0) do
+          if !tape_add(borrow! grad, left + i, g) do return false; fi
+        fi
+        if op eq 1 do
+          if !tape_add(borrow! grad, right, g) do return false; fi
+        fi
+        if op eq 5 do
+          if !tape_add(borrow! grad, left + i, g * (2.0 * x)) do return false; fi
+        fi
+        if op eq 6 do
+          if !tape_add(borrow! grad, right + i, 0.0 - g) do return false; fi
+        fi
+      }
+    fi
+  }
+  for (let int i = 0; i < inputs; set i <- i + 1) { published[i] = grad[i]; }
+  return true;
+}

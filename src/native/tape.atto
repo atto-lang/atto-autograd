@@ -1,0 +1,247 @@
+import module tensor from "./tensor.atto";
+
+// One ID per matrix. Appending a node after its parents gives an implicit
+// topological order. The tape owns the values and adjoints in flat arrays.
+pub define class Tape as
+    let mut Array<int> op;
+    let mut Array<int> left;
+    let mut Array<int> right;
+    let mut Array<int> rows;
+    let mut Array<int> cols;
+    let mut Array<int> start;
+    let mut Array<double> data;
+    let mut Array<double> grad;
+    let mut bool ready;
+    let mut bool differentiated;
+
+    pub constructor() {
+        self.op = new Array<int>(); self.left = new Array<int>(); self.right = new Array<int>();
+        self.rows = new Array<int>(); self.cols = new Array<int>(); self.start = new Array<int>();
+        self.data = new Array<double>(); self.grad = new Array<double>();
+        self.ready = true; self.differentiated = false;
+    }
+
+    check_node(int id): void {
+        if id < 0 || id >= self.op.size { panic! Error("unknown tape node"); }
+        return;
+    }
+
+    append(mut self)(int kind, int a, int b, int r, int c): int {
+        if !self.ready || r < 1 || c < 1 || r > 1048576 || c > 1048576 { panic! Error("invalid node"); }
+        if r * c > 1048576 - self.data.size || self.op.size >= 8192 { panic! Error("tape capacity"); }
+        val id = self.op.size;
+        self.start.add(self.data.size);
+        self.op.add(kind); self.left.add(a); self.right.add(b);
+        self.rows.add(r); self.cols.add(c);
+        for (let i = 0; i < r * c; i++) { self.data.add(0.0); self.grad.add(0.0); }
+        self.differentiated = false;
+        return id;
+    }
+
+    pub leaf(mut self)(int rows, int cols, Array<double> values, bool trainable): int {
+        if !tensor.fits(rows, cols, values.size) { panic! Error("leaf shape"); }
+        val id = self.append(trainable ? 1 : 0, -1, -1, rows, cols);
+        for (let i = 0; i < values.size; i++) { self.data.set(self.start[id] + i, values[i]); }
+        return id;
+    }
+
+    pub value(int id, int index): double {
+        self.check_node(id);
+        if !self.ready || index < 0 || index >= self.rows[id] * self.cols[id] { panic! Error("value index"); }
+        return self.data[self.start[id] + index];
+    }
+
+    pub gradient(int id, int index): double {
+        self.check_node(id);
+        if !self.differentiated || index < 0 || index >= self.rows[id] * self.cols[id] { panic! Error("gradient unavailable"); }
+        return self.grad[self.start[id] + index];
+    }
+
+    pub values(int id): Array<double> {
+        self.check_node(id);
+        if !self.ready { panic! Error("call forward after updating leaves"); }
+        val n = self.rows[id] * self.cols[id];
+        val result = tensor.zeros(n);
+        for (let i = 0; i < n; i++) { result.set(i, self.data[self.start[id] + i]); }
+        return result;
+    }
+
+    // 0 constant, 1 parameter, 2 product, 3 add, 4 subtract, 5 multiply,
+    // 6 ReLU, 7 sigmoid, 8 tanh, 9 mean, 10 sum, 11 stop-gradient.
+    run_node(mut self)(int id): void {
+        val kind = self.op[id];
+        if kind < 2 { return; }
+        val a = self.left[id];
+        val b = self.right[id];
+        val x = self.values(a);
+        val n = self.rows[id] * self.cols[id];
+        val out = tensor.zeros(n);
+        let bool ok = true;
+        if kind <= 5 {
+            val y = self.values(b);
+            val m = self.rows[a]; val k = self.cols[a];
+            val r = self.rows[b]; val c = self.cols[b];
+            if kind eq 2 { ok = tensor.matmul(m, k, c, x, false, y, false, borrow! out); }
+            if kind eq 3 { ok = tensor.add(m, k, x, r, c, y, borrow! out); }
+            if kind eq 4 { ok = tensor.sub(m, k, x, r, c, y, borrow! out); }
+            if kind eq 5 { ok = tensor.mul(m, k, x, r, c, y, borrow! out); }
+        }
+        if kind eq 6 { ok = tensor.relu(x, borrow! out); }
+        if kind eq 7 { ok = tensor.sigmoid(x, borrow! out); }
+        if kind eq 8 { ok = tensor.tanh(x, borrow! out); }
+        if kind eq 9 { out.set(0, tensor.sum(x) / x.size); }
+        if kind eq 10 { out.set(0, tensor.sum(x)); }
+        if kind eq 11 {
+            for (let i = 0; i < n; i++) { out.set(i, x[i]); }
+        }
+        if !ok { panic! Error("invalid tensor operation"); }
+        for (let j = 0; j < n; j++) {
+            if out[j] - out[j] != 0.0 { panic! Error("nonfinite value"); }
+            self.data.set(self.start[id] + j, out[j]);
+        }
+        return;
+    }
+
+    axis(int x, int y): int {
+        if x eq 1 { return y; }
+        if y eq 1 || x eq y { return x; }
+        panic! Error("broadcast mismatch");
+    }
+
+    binary(mut self)(int kind, int a, int b): int {
+        self.check_node(a); self.check_node(b);
+        let int r = self.rows[a];
+        let int c = self.cols[b];
+        if kind eq 2 {
+            if self.cols[a] != self.rows[b] { panic! Error("matmul mismatch"); }
+        } else {
+            r = self.axis(self.rows[a], self.rows[b]);
+            c = self.axis(self.cols[a], self.cols[b]);
+        }
+        val id = self.append(kind, a, b, r, c);
+        self.run_node(id);
+        return id;
+    }
+
+    unary(mut self)(int kind, int a): int {
+        self.check_node(a);
+        val scalar = kind eq 9 || kind eq 10;
+        val r = scalar ? 1 : self.rows[a];
+        val c = scalar ? 1 : self.cols[a];
+        val id = self.append(kind, a, -1, r, c);
+        self.run_node(id);
+        return id;
+    }
+
+    pub matmul(mut self)(int a, int b): int { return self.binary(2, a, b); }
+    pub add(mut self)(int a, int b): int { return self.binary(3, a, b); }
+    pub sub(mut self)(int a, int b): int { return self.binary(4, a, b); }
+    pub mul(mut self)(int a, int b): int { return self.binary(5, a, b); }
+    pub relu(mut self)(int a): int { return self.unary(6, a); }
+    pub sigmoid(mut self)(int a): int { return self.unary(7, a); }
+    pub tanh(mut self)(int a): int { return self.unary(8, a); }
+    pub mean(mut self)(int a): int { return self.unary(9, a); }
+    pub sum(mut self)(int a): int { return self.unary(10, a); }
+    pub detach(mut self)(int a): int { return self.unary(11, a); }
+    pub mse(mut self)(int a, int b): int {
+        val delta = self.sub(a, b);
+        val sq = self.mul(delta, delta);
+        return self.mean(sq);
+    }
+
+    accumulate(mut self)(int index, double contribution): void {
+        val next = self.grad[index] + contribution;
+        if next - next != 0.0 { panic! Error("nonfinite gradient"); }
+        self.grad.set(index, next);
+        return;
+    }
+
+    // Add both parent contributions, including when they share storage.
+    pullback(mut self)(int id): void {
+        val kind = self.op[id];
+        if kind < 2 || kind eq 11 { return; }
+        val a = self.left[id]; val b = self.right[id];
+        val m = self.rows[id]; val n = self.cols[id];
+        val offset = self.start[id];
+        if kind eq 9 || kind eq 10 {
+            val size = self.rows[a] * self.cols[a];
+            let double g = self.grad[offset];
+            if kind eq 9 { g = g / size; }
+            val first = self.start[a];
+            for (let i = 0; i < size; i++) { self.accumulate(first + i, g); }
+            return;
+        }
+        for (let i = 0; i < m; i++) {
+            for (let j = 0; j < n; j++) {
+                val at = offset + i * n + j;
+                val g = self.grad[at];
+                if g eq 0.0 { continue; }
+                if kind eq 2 {
+                    for (let p = 0; p < self.cols[a]; p++) {
+                        val ai = self.start[a] + i * self.cols[a] + p;
+                        val bi = self.start[b] + p * n + j;
+                        val ga = g * self.data[bi];
+                        self.accumulate(ai, ga);
+                        val gb = g * self.data[ai];
+                        self.accumulate(bi, gb);
+                    }
+                } else {
+                    val ai = self.start[a] + (self.rows[a] eq 1 ? 0 : i * self.cols[a]) + (self.cols[a] eq 1 ? 0 : j);
+                    if kind <= 5 {
+                        val bi = self.start[b] + (self.rows[b] eq 1 ? 0 : i * self.cols[b]) + (self.cols[b] eq 1 ? 0 : j);
+                        val ga = kind eq 5 ? g * self.data[bi] : g;
+                        self.accumulate(ai, ga);
+                        let double gb = g;
+                        if kind eq 4 { gb = 0.0 - g; }
+                        if kind eq 5 { gb = g * self.data[ai]; }
+                        self.accumulate(bi, gb);
+                    } else {
+                        val v = self.data[at];
+                        if kind eq 6 && v > 0.0 { self.accumulate(ai, g); }
+                        if kind eq 7 { self.accumulate(ai, g * v * (1.0 - v)); }
+                        if kind eq 8 { self.accumulate(ai, g * (1.0 - v * v)); }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    pub backward(mut self)(int loss): void {
+        self.check_node(loss);
+        if !self.ready || self.rows[loss] != 1 || self.cols[loss] != 1 { panic! Error("backward needs a current scalar loss"); }
+        for (let i = 0; i < self.grad.size; i++) { self.grad.set(i, 0.0); }
+        self.grad.set(self.start[loss], 1.0);
+        for (let j = 0; j <= loss; j++) { self.pullback(loss - j); }
+        self.differentiated = true;
+        return;
+    }
+
+    pub assign(mut self)(int id, Array<double> values): void {
+        self.check_node(id);
+        if self.op[id] > 1 || self.rows[id] * self.cols[id] != values.size { panic! Error("invalid leaf update"); }
+        for (let i = 0; i < values.size; i++) { self.data.set(self.start[id] + i, values[i]); }
+        self.ready = false; self.differentiated = false;
+        return;
+    }
+
+    pub forward(mut self)(): void {
+        self.ready = true; self.differentiated = false;
+        for (let i = 0; i < self.op.size; i++) { self.run_node(i); }
+        return;
+    }
+
+    pub sgd(mut self)(double rate): void {
+        if !self.differentiated || rate <= 0.0 || rate - rate != 0.0 { panic! Error("invalid SGD step"); }
+        for (let i = 0; i < self.op.size; i++) {
+            if self.op[i] eq 1 {
+                for (let j = 0; j < self.rows[i] * self.cols[i]; j++) {
+                    val k = self.start[i] + j;
+                    self.data.set(k, self.data[k] - rate * self.grad[k]);
+                }
+            }
+        }
+        self.forward();
+        return;
+    }
+end

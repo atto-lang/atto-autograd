@@ -1,0 +1,100 @@
+import class Tape from "./tape.atto";
+import module tensor from "./tensor.atto";
+
+fnc close(double a, double b): bool {
+    return a >= b - 0.0000001 && a <= b + 0.0000001;
+}
+
+// Central differences through matmul, broadcast bias, tanh, sigmoid and
+// a repeated input to the multiply node in mean squared error.
+fnc numerical(): int {
+    const mut t = new Tape();
+    val x = tensor.zeros(6);
+    x.set(0, -0.5); x.set(1, 1.5); x.set(2, 0.25);
+    x.set(3, 0.2); x.set(4, -0.7); x.set(5, 0.9);
+    val w = tensor.zeros(6);
+    if !tensor.uniform(302, 0.75, borrow! w) { return 1; }
+    val bias = tensor.zeros(2);
+    bias.set(0, 0.15); bias.set(1, -0.2);
+    val target = tensor.zeros(4);
+    target.set(0, 1.0); target.set(3, 1.0);
+    val a = t.leaf(2, 3, x, false);
+    val b = t.leaf(3, 2, w, true);
+    val c = t.leaf(1, 2, bias, true);
+    val expected = t.leaf(2, 2, target, false);
+    val product = t.matmul(a, b);
+    val logits = t.add(product, c);
+    val hidden = t.tanh(logits);
+    val prediction = t.sigmoid(hidden);
+    val loss = t.mse(prediction, expected);
+    t.backward(loss);
+    val analytic = tensor.zeros(14);
+    for (let i = 0; i < 6; i++) {
+        analytic.set(i, t.gradient(a, i));
+        analytic.set(6 + i, t.gradient(b, i));
+    }
+    analytic.set(12, t.gradient(c, 0)); analytic.set(13, t.gradient(c, 1));
+    for (let j = 0; j < 14; j++) {
+        val node = j < 6 ? a : (j < 12 ? b : c);
+        val k = Integer.rem(j, 6);
+        val data = t.values(node);
+        val saved = data[k];
+        data.set(k, saved + 0.00001);
+        t.assign(node, data); t.forward();
+        val plus = t.value(loss, 0);
+        data.set(k, saved - 0.00001);
+        t.assign(node, data); t.forward();
+        val minus = t.value(loss, 0);
+        data.set(k, saved); t.assign(node, data); t.forward();
+        if !close(analytic[j], (plus - minus) / 0.00002) { return 10 + j; }
+    }
+    return 0;
+}
+
+fnc shared(): int {
+    const mut t = new Tape();
+    val x = tensor.zeros(3);
+    x.set(0, -1.0); x.set(2, 3.0);
+    val a = t.leaf(3, 1, x, true);
+    val positive = t.relu(a);
+    val twice = t.add(positive, positive);
+    val stopped = t.detach(a);
+    val y = t.mul(twice, stopped);
+    val loss = t.sum(y);
+    t.backward(loss);
+    if t.gradient(a, 0) != 0.0 || t.gradient(a, 1) != 0.0 || t.gradient(a, 2) != 6.0 { return 30; }
+    t.backward(loss);
+    if t.gradient(a, 2) != 6.0 { return 31; }
+    val sum = t.sum(positive);
+    t.backward(sum);
+    if t.gradient(a, 1) != 0.0 || t.gradient(a, 2) != 1.0 || t.gradient(loss, 0) != 0.0 { return 32; }
+    return 0;
+}
+
+// Fit y = 2x - 1. The same graph is reused after every parameter update.
+fnc learn(): int {
+    const mut t = new Tape();
+    val x = tensor.zeros(3);
+    x.set(0, -1.0); x.set(2, 1.0);
+    val y = tensor.zeros(3);
+    y.set(0, -3.0); y.set(1, -1.0); y.set(2, 1.0);
+    val zero = tensor.zeros(1);
+    val source = t.leaf(3, 1, x, false);
+    val target = t.leaf(3, 1, y, false);
+    val weight = t.leaf(1, 1, zero, true);
+    val bias = t.leaf(1, 1, zero, true);
+    val product = t.matmul(source, weight);
+    val fit = t.add(product, bias);
+    val loss = t.mse(fit, target);
+    if !close(t.value(loss, 0), 11 / 3) { return 40; }
+    for (let i = 0; i < 50; i++) { t.backward(loss); t.sgd(0.25); }
+    if !close(t.value(weight, 0), 2.0) || !close(t.value(bias, 0), -1.0) { return 41; }
+    if t.value(loss, 0) > 0.000000000001 || t.value(target, 0) != -3.0 || t.value(source, 2) != 1.0 { return 42; }
+    return 0;
+}
+
+pub fnc main(): int {
+    val check = numerical(); if check != 0 { return check; }
+    val fan = shared(); if fan != 0 { return fan; }
+    return learn();
+}

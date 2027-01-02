@@ -1,0 +1,45 @@
+name: FP64 tape training
+on:
+  pull_request:
+    paths: ["src/fp64_tape.atto","examples/xor_tape.atto","test/fp64_tape_edges.atto","test/fp64-tape.mjs",".github/workflows/dense-tape.yml"]
+  push:
+    branches: [main]
+    paths: ["src/fp64_tape.atto","examples/xor_tape.atto","test/fp64_tape_edges.atto","test/fp64-tape.mjs",".github/workflows/dense-tape.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify pinned dependencies and execute compiled guests
+        run: |
+          set -euo pipefail
+          source_dir="$PWD"
+          cd "$RUNNER_TEMP"
+          fetch_tree(){
+            git init "$1"
+            git -C "$1" -c credential.helper= fetch --no-tags --depth=1 "https://github.com/atto-lang/atto-$1.git" "$2"
+            git -C "$1" checkout --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$2"
+            test "$(git -C "$1" rev-parse 'HEAD^{tree}')" = "$3"
+            git -C "$1" log -1 --format='%H %T'
+          }
+          fetch_tree source.rs a7e22230fd8578b5c8839e6e414c00593e9a0b9a e158b6464ffff9e33678f45da932ee97633abd36
+          fetch_tree source.llvm 1dd0f913988a15bba78e624ac378706f255227be 7130aebb034f6703170a7af34227fb8aff4fd829
+          fetch_tree tensor 21b53a4b9843ce48b6ef063e628a530043db402a d6b53c9d4586cb20a0560bbb853119a474fecaef
+          (cd source.rs && cargo build --locked --offline --bin attoc)
+          bash source.llvm/array-aot/build.sh source.rs "$RUNNER_TEMP/atto-llvm-array"
+          cd "$source_dir"
+          node test/fp64-tape.mjs "$RUNNER_TEMP/source.rs/target/debug/attoc" wasm "$RUNNER_TEMP/tensor"
+          node test/fp64-tape.mjs "$RUNNER_TEMP/source.rs/target/debug/attoc" esm "$RUNNER_TEMP/tensor"
+          node test/fp64-tape.mjs "$RUNNER_TEMP/atto-llvm-array" llvm "$RUNNER_TEMP/tensor"

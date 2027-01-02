@@ -1,4 +1,10 @@
-// Hosted example using zeros from atto-tensor/examples/xor_sgd.atto.
+// Hosted application storage. No array creation is required by the tape.
+fnc zeros(int length): Array<float> {
+  val Array<float> cells = new Array<float>();
+  for (let int i = 0; i < length; set i <- i + 1) { cells.add(0.0); }
+  return cells;
+}
+
 // Run the graph on every epoch, including the final prediction pass.
 pub fnc train_xor_ad(Array<float> x, Array<float> target, mut Array<float> w,
     mut Array<float> v, mut Array<float> bias, mut Array<float> history): bool {

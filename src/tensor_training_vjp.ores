@@ -51,7 +51,7 @@ define module TensorTrainingVjp as
     for int i = 0; i < n; i++ do
       let float expected = 0.0;
       if preactivation.values[i] > 0.0; do
-        expected = preactivation.values[i];
+        set expected <- preactivation.values[i];
       fi
       if saved_activation.values[i] != expected; do
         return Err("relu VJP stale activation");

@@ -18,6 +18,63 @@ Differentiable computation graphs, gradient propagation, and numerical correctne
 - Document input types, error behavior, shape and memory ownership requirements as applicable.
 - Distinguish CPU execution, SIMD, GPU offload, and other target-specific capabilities.
 
+## Reverse mode on native Atto
+
+[The native Tape class](src/native/tape.atto) records a graph of nonempty
+FP64 matrices. Each call returns an integer node ID local to the tape.
+Only earlier nodes are valid parents. Leaves copy their initial values.
+A tape stores up to 8,192 nodes and 1,048,576 scalar values, subject to
+runtime memory limits. Use finite inputs. Shape errors, stale gradients
+and invalid IDs fail the program.
+
+```atto
+const mut t = new Tape();
+val x = t.leaf(batch, inputs, observations, false);
+val w = t.leaf(inputs, actions, weights, true);
+val b = t.leaf(1, actions, offsets, true);
+val target = t.leaf(batch, actions, targets, false);
+val linear = t.matmul(x, w);
+val prediction = t.add(linear, b);
+val loss = t.mse(prediction, target);
+t.backward(loss);
+t.sgd(0.01);
+```
+
+- `matmul`, `add`, `sub`, `mul`, `relu`, `sigmoid`, `tanh`, `sum`,
+  `mean` and `mse` evaluate immediately. Elementwise operations use
+  singleton-axis broadcasting. ReLU uses a zero derivative at zero.
+- `backward(loss)` clears old gradients and seeds a scalar with one.
+  Both operands accumulate contributions, including shared nodes and
+  broadcast dimensions. `gradient(node, index)` uses a flat row-major
+  index. A fixed leaf can have a derivative. `detach` stops propagation.
+- `sgd(rate)` updates only trainable leaves, recomputes the graph and
+  invalidates the old gradients. Read parameters with `values(node)`.
+  To reuse the graph for new samples, `assign` leaves of the same shape,
+  then call `forward()` before reading computed values or differentiating.
+
+### Reproduce the native checks
+
+Use the [LLVM build](https://github.com/atto-lang/atto-source.llvm/tree/78806afc2016b9ec77df51cc9ca31ce82f89bae3)
+with Clang 23 and the [native tensor module](https://github.com/atto-lang/atto-tensor/pull/20).
+Run these commands from this checkout with sibling LLVM and tensor repos.
+
+```sh
+set -eu
+LLVM_ROOT=../atto-source.llvm
+cargo build --manifest-path "$LLVM_ROOT/nominal-compiler/Cargo.toml" --bin atto-llvm
+mkdir -p target/package
+git -C ../atto-tensor show 8c7ac149caed501c5a038c21fe650735ca7d673a:src/native/tensor.atto >target/package/tensor.atto
+cp src/native/*.atto target/package/
+sh "$LLVM_ROOT/scripts/compile-nominal-aot.sh" \
+  "$LLVM_ROOT/nominal-compiler/target/debug/atto-llvm" target/package/check.atto target/check
+test "$(target/check)" = 0
+```
+
+[The checks](src/native/check.atto) compare 14 derivatives with central
+differences at step 0.00001 and tolerance 0.0000001. They also exercise
+gradient accumulation, repeated backward passes, stopping gradients and
+50 updates fitting y = 2x − 1. Set `SANITIZE=1` for a sanitizer build.
+
 ## CPU tensor gradients
 
 Check out `atto-tensor` next to this repository. `TensorVjp`, `RowGatherVjp`,

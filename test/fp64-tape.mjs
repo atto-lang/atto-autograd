@@ -8,7 +8,7 @@ const guest=await import(pathToFileURL(resolve(process.argv[4],'tests/fp64-guest
 const {run,training,kernel,cleanup,target}=guest;
 const tape=readFileSync('src/fp64_tape.atto','utf8');
 const train=readFileSync('examples/xor_tape.atto','utf8');
-const source=kernel+'\n'+train+'\n'+tape+'\n';
+const source=kernel+'\n'+tape+'\n'+train+'\n';
 try{
   // Compile only the tape trainer and the borrowed tensor kernels.
   assert.doesNotMatch(tape,/\bnew\b|\.add\(|\b(?:alloc|std)\./);
